@@ -145,7 +145,7 @@ def run_iteration(initial_ldfs, curve_fits, r_squared, first_index, last_index, 
     top_2_curves = all_curves_ranked[:2]
 
     logger.info("Phase 1: Running iteration with top 2 curves: %s", top_2_curves)
-    converged_phase1, total_count_1 = validate_iteration(
+    converged_phase1, non_converged_phase1, total_count_1 = validate_iteration(
         initial_ldfs=initial_ldfs,
         curve_fits=curve_fits,
         curves_to_use=top_2_curves,
@@ -161,7 +161,7 @@ def run_iteration(initial_ldfs, curve_fits, r_squared, first_index, last_index, 
             "Retrying with all 4 curves.",
             total_count_1,
         )
-        converged_phase2, total_count_2 = validate_iteration(
+        converged_phase2, non_converged_phase2, total_count_2 = validate_iteration(
             initial_ldfs=initial_ldfs,
             curve_fits=curve_fits,
             curves_to_use=all_curves_ranked,
@@ -170,9 +170,11 @@ def run_iteration(initial_ldfs, curve_fits, r_squared, first_index, last_index, 
             config=cfg,
         )
         converged = converged_phase2
+        non_converged = non_converged_phase1 + non_converged_phase2
         total_count = total_count_1 + total_count_2
     else:
         converged = converged_phase1
+        non_converged = non_converged_phase1
         total_count = total_count_1
 
     # --- Always include the initial VW selection as a fallback ---
@@ -183,18 +185,27 @@ def run_iteration(initial_ldfs, curve_fits, r_squared, first_index, last_index, 
         "level": 0,
         "gen_from_dist": "Initial",
         "call_count": 0,
-        "converged": True,  # treated as converged for scoring purposes
+        "converged": True,
     }
     converged.insert(0, initial_entry)
 
+    # Combine all iterations (converged + non-converged) like R does
+    all_iterations = converged + non_converged
+
     logger.info(
-        "Iteration complete. %d converged iterations found (including initial). "
-        "%d total branches explored.",
+        "Iteration complete. %d converged (including initial), "
+        "%d non-converged, %d total branches explored.",
         len(converged),
+        len(non_converged),
         total_count,
     )
 
-    return converged
+    return {
+        "all_iterations": all_iterations,
+        "converged": converged,
+        "non_converged": non_converged,
+        "total_count": total_count,
+    }
 
 
 # =============================================================================
@@ -252,8 +263,11 @@ def validate_iteration(initial_ldfs, curve_fits, curves_to_use, first_index, las
     )
     stack = [root]
 
-    # --- Storage for converged (valid) iterations ---
+    # --- Storage for ALL iterations (converged + non-converged) ---
+    # R keeps every branch explored. We separate them for scoring later,
+    # but return both so row counts match R's iterations_df.
     converged = []
+    non_converged = []
 
     # --- Iteration counter (equivalent to R's function_counter) ---
     iteration_count = 0
@@ -312,6 +326,13 @@ def validate_iteration(initial_ldfs, curve_fits, curves_to_use, first_index, las
                 iteration_count,
                 violation_index,
             )
+            non_converged.append({
+                "ldfs": list(current.ldfs),
+                "level": current.level,
+                "gen_from_dist": current.gen_from_dist,
+                "call_count": iteration_count,
+                "converged": False,
+            })
             continue  # abandon this branch, move to next on stack
 
         # --- Step 3: Create new branches for each eligible curve ---
@@ -353,7 +374,7 @@ def validate_iteration(initial_ldfs, curve_fits, curves_to_use, first_index, las
             len(converged),
         )
 
-    return converged, iteration_count
+    return converged, non_converged, iteration_count
 
 
 # =============================================================================
