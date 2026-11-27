@@ -105,10 +105,15 @@ def calc_vw_weighted_rmse(vw_ldfs, dev_lens, age_to_age_outliers,
     """
 
     # --- Step 1: Build the factors table ---
+    # R trims VW LDFs to match actual triangle size for L-tailed (YY) profiles
+    # R line 14: if(sml_flag=='L') {VW_Averages_df = data.frame(V1=VW_Averages_df[1:years_analyzed,])}
+    num_dev = len(dev_lens)
+    vw_ldfs_trimmed = vw_ldfs[:num_dev]
+
     # Reverse order: shortest dev first → compute CDF chain → Cum_Percentages
     factors_df = pd.DataFrame({
         "dev_len": np.array(dev_lens)[::-1],
-        "Incr_Factors": vw_ldfs[::-1],
+        "Incr_Factors": vw_ldfs_trimmed[::-1],
     })
     factors_df["Cum_Factors"] = factors_df["Incr_Factors"].cumprod()
     factors_df["Cum_Percentages"] = 1.0 / factors_df["Cum_Factors"]
@@ -120,6 +125,8 @@ def calc_vw_weighted_rmse(vw_ldfs, dev_lens, age_to_age_outliers,
 
     # --- Step 2: Join VW averages back to actual age-to-age factors ---
     ata = age_to_age_outliers.copy()
+    # Guard: ensure dev_len is only a column, not also in the index
+    ata = ata.reset_index(drop=True)
     ata = ata.merge(
         factors_df[["dev_len", "Incr_Factors", "Cum_Factors", "Cum_Percentages"]],
         on="dev_len",
@@ -136,13 +143,19 @@ def calc_vw_weighted_rmse(vw_ldfs, dev_lens, age_to_age_outliers,
     ata = (
         ata.groupby("dev_len", group_keys=False)
         .apply(lambda g: g.nlargest(n_period, "exp_year"))
+        .reset_index(drop=True)
     )
 
     # --- Step 4: Compute RMSE per development period ---
-    dev_len_rmse = (
-        ata.groupby("dev_len")
-        .apply(lambda g: _rmse(g["age_to_age"].values, g["Incr_Factors"].values))
-        .reset_index(name="dev_len_rmse")
+    # Ensure dev_len is only a column, not also an index level
+    if "dev_len" in ata.index.names:
+        ata = ata.reset_index(drop=True)
+
+    dev_len_rmse = {}
+    for dev, group in ata.groupby("dev_len"):
+        dev_len_rmse[dev] = _rmse(group["age_to_age"].values, group["Incr_Factors"].values)
+    dev_len_rmse = pd.DataFrame(
+        list(dev_len_rmse.items()), columns=["dev_len", "dev_len_rmse"]
     )
 
     dev_len_rmse = dev_len_rmse.merge(
@@ -335,9 +348,14 @@ def calc_iteration_weighted_rmse(iteration_ldfs, dev_lens, inc_by_ay,
     """
 
     # --- Step 1: Build factors table (reverse, cumprod, Cum_Percentages) ---
+    # R trims iteration LDFs to match actual triangle size for L-tailed (YY) profiles
+    # R line 107: if(sml_flag=='L') {converged_df = converged_df[1:years_analyzed,]}
+    num_dev = len(dev_lens)
+    iteration_ldfs_trimmed = iteration_ldfs[:num_dev]
+
     factors_df = pd.DataFrame({
         "dev_len": np.array(dev_lens)[::-1],
-        "Incr_Factors": iteration_ldfs[::-1],
+        "Incr_Factors": iteration_ldfs_trimmed[::-1],
     })
     factors_df["Cum_Factors"] = factors_df["Incr_Factors"].cumprod()
     factors_df["Cum_Percentages"] = 1.0 / factors_df["Cum_Factors"]
@@ -412,6 +430,9 @@ def calc_iteration_weighted_rmse(iteration_ldfs, dev_lens, inc_by_ay,
 
     # --- Step 6: Compute RMSE per development period ---
     # Compare inc_to_ult (actual %) vs Cum_Percentages (predicted %)
+    if "dev_len" in ac.index.names:
+        ac = ac.reset_index(drop=True)
+
     actuals_cum_rmse = (
         ac.groupby("dev_len")
         .apply(lambda g: _rmse(g["inc_to_ult"].values, g["Cum_Percentages"].values))
