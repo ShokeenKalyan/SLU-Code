@@ -281,20 +281,39 @@ def run_profile(profile_id, all_profiles_data, vena_data, settings):
         # These indexes tell the iteration algorithm where development ends
         # and where anomalous sub-1.0 factors appear.
 
-        state["factor_one_idx"] = factors.get_factor_one_index(
-            state["initial_ldfs"], state["triangle"], settings
+        last_dev_period_index = config.get_last_dev_period_index(
+            settings, state["sml_flag"]
         )
 
+        state["factor_one_idx"] = factors.get_factor_one_index(
+            profile_id=profile_id,
+            sml_flag=state["sml_flag"],
+            actuals_df=state["triangle"]["actuals_cl_profile"],
+            last_dev_period_index=last_dev_period_index,
+            factor_1_index_threshold=settings["factor_1_index_threshold"],
+            consecutive_less_than_one_num=settings["consecutive_less_than_one_num"],
+            analysis_year=settings["analysis_year"],
+            analysis_qtr=settings["analysis_qtr"],
+            analysis_val_flag=settings["analysis_val_flag"],
+        )
+
+        end_index = state["factor_one_idx"]["end_index"]
+
         state["factor_lt_one_idx"] = factors.get_factor_less_than_one_index(
-            state["initial_ldfs"], settings
+            ldfs=state["initial_ldfs"],
+            consecutive_less_than_one_num=settings["consecutive_less_than_one_num"],
+            index_cons_1=end_index,
         )
 
         state["prop_lt_one"] = factors.get_proportion_less_than_one(
-            state["initial_ldfs"], state["factor_one_idx"]
+            ldfs=state["initial_ldfs"],
+            index_cons_1=end_index,
         )
 
-        state["default_last_lt_one"] = factors.get_default_last_index_lt_one(
-            state["initial_ldfs"], settings
+        state["default_last_lt_one"] = factors.get_default_last_index_less_than_one(
+            ldfs=state["initial_ldfs"],
+            index_cons_1=end_index,
+            incr_pct_change_threshold=settings["incr_pct_change_threshold"],
         )
 
 
@@ -303,25 +322,64 @@ def run_profile(profile_id, all_profiles_data, vena_data, settings):
         # THE CORE OF MBR. Finds the optimal LDF sequence by exploring a
         # tree of curve-fit substitutions, pruned by constraints.
 
-        state["iterations"] = iteration.run_iteration(
+        iteration_result = iteration.run_iteration(
             initial_ldfs=state["initial_ldfs"],
             curve_fits=state["curves"]["curve_values"],
             r_squared=state["curves"]["r_squared"],
             first_index=settings.get("default_first_index", 1),
-            last_index=state["factor_one_idx"].get("factor_one_index",
+            last_index=state["factor_one_idx"].get("end_index",
                            settings.get("default_last_index", 20)),
             config=settings,
         )
 
-        # Score all converged iterations by weighted RMSE and pick the best
-        state["best_iteration"] = rmse.select_best_iteration(
-            state["iterations"], state["triangle"], settings
+        # Store all iterations (converged + non-converged) for dump matching R
+        state["iterations"] = iteration_result["all_iterations"]
+        state["converged_iterations"] = iteration_result["converged"]
+        state["non_converged_iterations"] = iteration_result["non_converged"]
+
+        # Score all converged iterations by weighted RMSE and pick the best.
+        # select_best_iteration expects a list of LDF arrays (not dicts),
+        # so extract just the "ldfs" from each converged dict.
+        converged_ldf_arrays = [
+            iter_dict["ldfs"] for iter_dict in state["converged_iterations"]
+        ]
+        best_iter_raw = rmse.select_best_iteration(
+            converged_ldf_arrays, state["triangle"], settings
         )
+
+        # Build the two output DataFrames that R writes to SQL:
+        #   iteration_weighted_rmse_df — one RMSE score per converged iteration
+        #   best_iteration_factors_df  — LDF/CDF/Cum_Pct table of the winner
+        rmse_scores = best_iter_raw["all_rmse_scores"]
+        rmse_details = pd.DataFrame({
+            "res_year": settings["analysis_year"],
+            "res_qtr": settings["analysis_qtr"],
+            "val_flag": settings["analysis_val_flag"],
+            "profile_id": profile_id,
+            "converged_iteration_num": range(1, len(rmse_scores) + 1),
+            "weighted_rmse": rmse_scores,
+        })
+
+        best_result = best_iter_raw.get("best_result") or {}
+        ldfs_df = best_result.get("factors_df", pd.DataFrame())
+
+        # Get the best iteration's LDF array
+        best_idx = best_iter_raw["best_index"]
+        best_ldfs = converged_ldf_arrays[best_idx] if best_idx >= 0 else state["initial_ldfs"]
+
+        state["best_iteration"] = {
+            **best_iter_raw,
+            "rmse_details": rmse_details,
+            "ldfs_df": ldfs_df,
+            "ldfs": best_ldfs,
+        }
 
         # The selected LDFs from the best iteration
         state["selected_ldfs"] = state["best_iteration"]["ldfs"]
 
-        print(f"  [{profile_id}] Iteration: {len(state['iterations'])} converged, "
+        print(f"  [{profile_id}] Iteration: "
+              f"{len(state['converged_iterations'])} converged, "
+              f"{len(state['non_converged_iterations'])} non-converged, "
               f"best RMSE={state['best_iteration'].get('rmse', 0):.6f}")
 
 
@@ -330,7 +388,9 @@ def run_profile(profile_id, all_profiles_data, vena_data, settings):
         # Extrapolates loss development beyond the observed triangle.
 
         state["tail_factor"] = factors.compute_tail_factor_experience(
-            state["selected_ldfs"], state["factor_one_idx"]
+            initial_selected_incr_ldfs=state["selected_ldfs"],
+            factor_1_index=state["factor_one_idx"]["end_index"],
+            outlier_detection_last_dev_period_index=last_dev_period_index,
         )
 
         # Recompute CDFs and percent-developed incorporating the tail
