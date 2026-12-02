@@ -322,14 +322,93 @@ def run_profile(profile_id, all_profiles_data, vena_data, settings):
         # THE CORE OF MBR. Finds the optimal LDF sequence by exploring a
         # tree of curve-fit substitutions, pruned by constraints.
 
+        # --- Determine iteration last_index using R's 4-case logic ---
+        # R lines 946-1013 of SLU_main_code.R
+        default_first_index = settings.get("default_first_index", 1)
+        default_last_index_original = settings.get("default_last_index", 20)
+        index_cons_1 = state["factor_one_idx"]["end_index"]
+
+        # Clamp index_cons_1 (R line 928-930)
+        if index_cons_1 < default_first_index:
+            index_cons_1 = default_first_index + 1
+
+        # Check if less-than-one factors should be included (R line 950)
+        consecutive_lt1_idx = state["factor_lt_one_idx"]
+        prop_lt1 = state["prop_lt_one"]
+        incr_pct_flag = state["default_last_lt_one"]["incr_pct_change_grt_than_threshold"]
+        incr_pct_idx = state["default_last_lt_one"]["default_last_index"]
+
+        include_lt1 = (
+            (consecutive_lt1_idx > 0 and consecutive_lt1_idx < index_cons_1)
+            or prop_lt1 >= settings.get("prop_less_than_one_factors_threshold", 0.4)
+            or incr_pct_flag
+        )
+
+        # Compute index_less_than_one_factors (R lines 955-959)
+        index_less_than_one_factors = 0
+        if include_lt1:
+            if consecutive_lt1_idx != 0:
+                index_less_than_one_factors = min(consecutive_lt1_idx, incr_pct_idx)
+            else:
+                index_less_than_one_factors = incr_pct_idx
+
+        # Adjust default_last_index (R lines 962, 967)
+        default_last_index = default_last_index_original
+        if include_lt1:
+            default_last_index = min(default_last_index, index_less_than_one_factors - 1)
+        default_last_index = max(default_first_index, default_last_index)
+
+        # 4-case branching (R lines 975-1013)
+        brs_start = -1  # best_rsq_replace start (set below if needed)
+        brs_end = -1     # best_rsq_replace end
+
+        if not include_lt1:
+            if index_cons_1 > default_last_index_original:
+                # Case A: iteration 1→default_last_index_original, brs fills gap
+                iter_last_index = default_last_index_original
+                brs_start = default_last_index_original + 1
+                brs_end = index_cons_1 - 1
+            else:
+                # Case B: iteration 1→index_cons_1-1, no brs
+                iter_last_index = index_cons_1 - 1
+        else:
+            if index_less_than_one_factors > default_last_index_original:
+                # Case C: iteration 1→default_last_index_original, brs fills gap
+                iter_last_index = default_last_index_original
+                brs_start = default_last_index_original + 1
+                brs_end = index_less_than_one_factors - 1
+            else:
+                # Case D: iteration 1→adjusted default_last_index, no brs
+                iter_last_index = default_last_index
+
+        print(f"  [{profile_id}] Iteration range: {default_first_index}→{iter_last_index}, "
+              f"index_cons_1={index_cons_1}, include_lt1={include_lt1}, "
+              f"brs_range={'none' if brs_start > brs_end else f'{brs_start}→{brs_end}'}")
+
+        # Convert from R's 1-based indexes to Python's 0-based indexes.
+        # All variables above (default_first_index, iter_last_index, etc.)
+        # are R-style 1-based. Python arrays are 0-based, so subtract 1.
+        py_first_index = default_first_index - 1
+        py_last_index = iter_last_index - 1
+
+        # Trim LDFs for iteration — R lines 909-915
+        # L-tailed uses yearly data so x has years_analyzed (25) values.
+        # S/M-tailed uses quarterly so x has 4*years_analyzed-(4-analysis_qtr) (99) values.
+        if state["sml_flag"] == "L":
+            iteration_ldfs = state["initial_ldfs"][:settings["years_analyzed"]]
+        else:
+            n_dev = 4 * settings["years_analyzed"] - (4 - settings["analysis_qtr"])
+            iteration_ldfs = state["initial_ldfs"][:n_dev]
+
+        _debug_prof = profile_id if profile_id == "LWSP_NA_Direct" else None
         iteration_result = iteration.run_iteration(
-            initial_ldfs=state["initial_ldfs"],
+            initial_ldfs=iteration_ldfs,
             curve_fits=state["curves"]["curve_values"],
             r_squared=state["curves"]["r_squared"],
-            first_index=settings.get("default_first_index", 1),
-            last_index=state["factor_one_idx"].get("end_index",
-                           settings.get("default_last_index", 20)),
+            first_index=py_first_index,
+            last_index=py_last_index,
             config=settings,
+            debug_profile=_debug_prof,
         )
 
         # Store all iterations (converged + non-converged) for dump matching R
@@ -337,14 +416,79 @@ def run_profile(profile_id, all_profiles_data, vena_data, settings):
         state["converged_iterations"] = iteration_result["converged"]
         state["non_converged_iterations"] = iteration_result["non_converged"]
 
+        # --- Post-processing all_branches to match R's iterations_df ---
+        # R line 1069: apply best_rsq_replace to all branches
+        # R lines 1089-1096: set values after index_cons_1 to 1
+        # R line 1109: force first entry's Convergence to 1
+        all_branches = iteration_result["all_branches"]
+
+        # Apply best_rsq_replace if there is a tail zone gap to fill
+        # brs_start/brs_end are R-style 1-based; convert to 0-based for Python
+        if brs_start <= brs_end and brs_start > 0:
+            py_brs_start = brs_start - 1
+            py_brs_end = brs_end - 1
+            for branch in all_branches:
+                iteration.best_rsq_replace(
+                    branch,
+                    start_index=py_brs_start,
+                    end_index=py_brs_end,
+                    curve_fits=state["curves"]["curve_values"],
+                    r_squared=state["curves"]["r_squared"],
+                )
+
+        # R line 1109: Force first entry's Convergence to 1.
+        # This MUST happen AFTER best_rsq_replace so that best_rsq_replace
+        # skips the initial entry (which has Convergence=0 and violations).
+        # R does: iterations_list_final[[1]]$Convergence = 1 at line 1109.
+        if all_branches:
+            all_branches[0]["converged"] = True
+
+        # R lines 1089-1096: set values from index_cons_1 onwards to 1
+        # index_cons_1 is R-style 1-based; convert to 0-based for Python
+        n_ldfs = len(state["initial_ldfs"])
+        py_index_cons_1 = index_cons_1 - 1
+        if py_index_cons_1 < n_ldfs:
+            for branch in all_branches:
+                for i in range(py_index_cons_1, len(branch["ldfs"])):
+                    branch["ldfs"][i] = 1
+
+        # Expand to multi-row DataFrame matching R's iterations_df
+        state["iterations_df"] = iteration.expand_iterations_to_df(all_branches)
+        state["all_branches"] = all_branches
+
+        print(f"  [{profile_id}] iterations_df: {len(state['iterations_df'])} rows "
+              f"({len(all_branches)} iterations × {n_ldfs} dev periods)")
+
+        state["iterations_df_row_count"] = pd.DataFrame([{
+            "profile_id": profile_id,
+            "row_count": len(state["iterations_df"]),
+        }])
+
         # Score all converged iterations by weighted RMSE and pick the best.
         # select_best_iteration expects a list of LDF arrays (not dicts),
         # so extract just the "ldfs" from each converged dict.
         converged_ldf_arrays = [
             iter_dict["ldfs"] for iter_dict in state["converged_iterations"]
         ]
+
+        # dev_lens = the development period lengths from the triangle columns
+        dev_lens = state["triangle"]["triangle_cum"].columns.tolist()
+
+        # max_non_zero_inc_year for this profile
+        max_non_zero_inc_year = all_profiles_data.get(
+            "max_non_zero_inc_year", {}
+        ).get(profile_id, settings["analysis_year"])
+
         best_iter_raw = rmse.select_best_iteration(
-            converged_ldf_arrays, state["triangle"], settings
+            converged_iterations=converged_ldf_arrays,
+            dev_lens=dev_lens,
+            inc_by_ay=state["triangle"]["inc_by_ay"],
+            actuals_cum=state["triangle"]["actuals_cum_profile"],
+            exp_year_dev_len=state["triangle"]["exp_year_dev_len"],
+            profile_id=profile_id,
+            sml_flag=state["sml_flag"],
+            max_non_zero_inc_year=max_non_zero_inc_year,
+            config=settings,
         )
 
         # Build the two output DataFrames that R writes to SQL:
@@ -382,6 +526,24 @@ def run_profile(profile_id, all_profiles_data, vena_data, settings):
               f"{len(state['non_converged_iterations'])} non-converged, "
               f"best RMSE={state['best_iteration'].get('rmse', 0):.6f}")
 
+        # R lines 1117-1181: Build iterations_summary_table_df
+        # R counts from iterations_df (built from all_branches), not separate lists.
+        # Each branch in all_branches has converged=True/False.
+        n_converged = sum(1 for b in all_branches if b["converged"]) or None
+        n_non_converged = sum(1 for b in all_branches if not b["converged"]) or None
+        initial_selection_selected = "Y" if best_idx == 0 else "N"
+        best_weighted_rmse = best_iter_raw["best_weighted_rmse"]
+
+        state["iterations_summary_table_df"] = pd.DataFrame([{
+            "res_year": settings["analysis_year"],
+            "res_qtr": settings["analysis_qtr"],
+            "val_flag": settings["analysis_val_flag"],
+            "profile_id": profile_id,
+            "Converged_iterations": n_converged,
+            "Non_Converged_iterations": n_non_converged,
+            "Initial_Selection_selected": initial_selection_selected,
+            "min_weighted_rmse": best_weighted_rmse,
+        }])
 
         # ── Step 9: Compute tail factor ──────────────────────────────────
         # R equivalent: fn_tail_factor_experience_method()
@@ -528,6 +690,8 @@ def combine_profile_results(successful_results):
         ("best_iter_final",                         "selected_ldfs",     None),
         ("weighted_avg_ldf_df",                     "ldf_df",            None),
         ("weighted_avg_ldf_wo_outliers_df",         "ldf_df_wo_outliers", None),
+        ("iterations_summary_table_df",             "iterations_summary_table_df", None),
+        ("iterations_df_row_count",                 "iterations_df_row_count",     None),
     ]
 
     for result_key, state_key, sub_key in keys_to_stack:
