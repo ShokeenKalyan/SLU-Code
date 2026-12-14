@@ -472,40 +472,104 @@ def compute_rr_ultimates(df, config):
 # 7. Orchestrator — compute all methods
 # ---------------------------------------------------------------------------
 
-def compute_all_ultimates(state, config):
+def compute_all_ultimates(ldfs_df, exp_year_dev_len, inc_by_ay,
+                          vena_vectors, vena_methods, config):
     """
-    Run all four actuarial methods on the profile data.
+    Build ult_assumptions_df and run all four actuarial methods.
 
-    This is called from main.py after LDFs, tail factors, and Cum_Percentages
-    have been computed. It adds DFM, BF, CC, and LR ultimate columns to the
-    exposure-year data.
+    R equivalent: lines 1256-1298 of SLU_main_code.R
+    - Joins tail-adjusted factors with exp_year and Gross_Incurred
+    - Joins Vena assumption inputs (Premium, BF_IELR, etc.)
+    - Computes DFM, BF, CC, LR ultimates
 
     Parameters
     ----------
-    state : dict
-        The profile state dictionary. Must contain a DataFrame at
-        state["profile_data"] with all required columns for each method.
+    ldfs_df : pd.DataFrame
+        Tail-adjusted factors with columns: dev_len, Incr_Factors,
+        Cum_Factors, Cum_Percentages.
+    exp_year_dev_len : pd.DataFrame
+        Mapping of exp_year to max_dev_len (diagonal position).
+    inc_by_ay : pd.DataFrame
+        Gross_Incurred per exposure year.
+    vena_vectors : pd.DataFrame
+        Vena assumption vectors for this profile (filtered, wide format).
+    vena_methods : pd.DataFrame or None
+        Vena method name selections for this profile.
     config : dict
         Pipeline configuration.
 
     Returns
     -------
     pd.DataFrame
-        The profile DataFrame with all ultimate columns added.
+        One row per exposure year with all ultimates.
     """
-    df = state["profile_data"].copy()
+    # ── Step 1: Build per-exposure-year factors from tail-adjusted ldfs_df ──
+    # R lines 1260-1266: join factors to each AY's diagonal dev_len
+    df = ldfs_df[["dev_len", "Incr_Factors", "Cum_Factors", "Cum_Percentages"]].merge(
+        exp_year_dev_len.rename(columns={"max_dev_len": "dev_len"}),
+        on="dev_len",
+        how="inner",
+    )
 
-    # 1. DFM — always computed
+    # Join Gross_Incurred per exposure year
+    df = df.merge(inc_by_ay[["exp_year", "Gross_Incurred"]], on="exp_year", how="inner")
+
+    # ── Step 2: Join Vena inputs ──
+    # R lines 1270-1279: rename Vena columns to short names and join by exp_year
+    vena_rename = {
+        "Exposure Year": "exp_year",
+        "Selected FY Ultimate Premium": "Premium",
+        "BF IELR (Att)": "BF_IELR",
+        "Premium Adjustment Index": "PAI",
+        "Loss Trend Index": "LTI",
+        "CC Exposure Period Weight": "CC_Exp_weight",
+        "Previous Vauation CC Detrended LR (Att)": "Prev_Val_CC_Detrended_LR",
+        "Actuarial LR (Att)": "Actuarial_LR",
+        "Financial Budget LR (Att)": "Financial_Budget_LR",
+        "YTD + Budget Ultimate Loss": "YTD + Budget Ultimate Loss",
+    }
+
+    if vena_vectors is not None and not vena_vectors.empty:
+        vena = vena_vectors.copy()
+        existing_renames = {k: v for k, v in vena_rename.items() if k in vena.columns}
+        vena = vena.rename(columns=existing_renames)
+        vena_cols = [c for c in ["exp_year", "Premium", "BF_IELR", "PAI", "LTI",
+                                  "CC_Exp_weight", "Prev_Val_CC_Detrended_LR",
+                                  "Actuarial_LR", "Financial_Budget_LR",
+                                  "YTD + Budget Ultimate Loss"]
+                     if c in vena.columns]
+        df = df.merge(vena[vena_cols], on="exp_year", how="left")
+
+    # Join method name selections (Selected_LR_Met per exp_year)
+    # R lines 1274-1279
+    if vena_methods is not None and not vena_methods.empty:
+        methods = vena_methods.copy()
+        if "Exposure Year" in methods.columns:
+            methods = methods.rename(columns={"Exposure Year": "exp_year"})
+        if "Selected LR Method (Att)" in methods.columns:
+            methods = methods.rename(columns={"Selected LR Method (Att)": "Selected_LR_Met"})
+        if "exp_year" in methods.columns and "Selected_LR_Met" in methods.columns:
+            df = df.merge(methods[["exp_year", "Selected_LR_Met"]], on="exp_year", how="left")
+
+    # Fill missing Vena columns with defaults
+    for col, default in [("Premium", 0), ("BF_IELR", 0), ("PAI", 1),
+                         ("LTI", 1), ("CC_Exp_weight", 0),
+                         ("Prev_Val_CC_Detrended_LR", 0), ("Actuarial_LR", 0),
+                         ("Financial_Budget_LR", 0), ("Selected_LR_Met", ""),
+                         ("YTD + Budget Ultimate Loss", 0)]:
+        if col not in df.columns:
+            df[col] = default
+
+    df = df.fillna(0)
+
+    # ── Step 3: Compute all four methods ──
+    # R line 1284-1290
     df = compute_dfm_ultimate(df)
-
-    # 2. BF — needs BF_IELR and Premium
     df = compute_bf_ultimate(df, config)
 
-    # 3. CC — needs CC weights and Premium
     use_prev = config.get("method_update_flag", 0) == 1
     df = compute_cc_ielr(df, config, use_prev_valuation=use_prev)
 
-    # 4. LR — needs BF_IELR_modified (from BF step) and Premium
     df = compute_lr_ultimate(df, config)
 
     return df
