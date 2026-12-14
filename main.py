@@ -285,6 +285,16 @@ def run_profile(profile_id, all_profiles_data, vena_data, settings):
             settings, state["sml_flag"]
         )
 
+        # R: outlier_detection_last_dev_period_index from fn_get_age_to_age_outliers()
+        outlier_last_dev_period_index = state["outliers"]["outlier_detection_last_dev_period_index"]
+
+        state["outlier_last_dev_period_index_df"] = pd.DataFrame([{
+            "res_year": settings["analysis_year"],
+            "res_qtr": settings["analysis_qtr"],
+            "profile_id": profile_id,
+            "outlier_detection_last_dev_period_index": outlier_last_dev_period_index,
+        }])
+
         state["factor_one_idx"] = factors.get_factor_one_index(
             profile_id=profile_id,
             sml_flag=state["sml_flag"],
@@ -424,7 +434,10 @@ def run_profile(profile_id, all_profiles_data, vena_data, settings):
 
         # Apply best_rsq_replace if there is a tail zone gap to fill
         # brs_start/brs_end are R-style 1-based; convert to 0-based for Python
-        if brs_start <= brs_end and brs_start > 0:
+        # NOTE: R's start:end goes backward when start > end (e.g. 21:20 = c(21,20)).
+        # This happens when brs_start = brs_end + 1 (off by exactly 1).
+        # In that case R still replaces both positions, so Python must too.
+        if brs_start > 0 and brs_end > 0 and brs_start <= brs_end + 1:
             py_brs_start = brs_start - 1
             py_brs_end = brs_end - 1
             for branch in all_branches:
@@ -468,16 +481,21 @@ def run_profile(profile_id, all_profiles_data, vena_data, settings):
         # select_best_iteration expects a list of LDF arrays (not dicts),
         # so extract just the "ldfs" from each converged dict.
         converged_ldf_arrays = [
-            iter_dict["ldfs"] for iter_dict in state["converged_iterations"]
+            branch["ldfs"] for branch in all_branches if branch["converged"]
         ]
 
         # dev_lens = the development period lengths from the triangle columns
         dev_lens = state["triangle"]["triangle_cum"].columns.tolist()
 
         # max_non_zero_inc_year for this profile
-        max_non_zero_inc_year = all_profiles_data.get(
-            "max_non_zero_inc_year", {}
-        ).get(profile_id, settings["analysis_year"])
+        max_non_zero_inc_ay = all_profiles_data.get("max_non_zero_inc_year", pd.DataFrame())
+        max_non_zero_inc_year = max_non_zero_inc_ay.loc[
+            max_non_zero_inc_ay["profile_id"] == profile_id, "max_non_zero_inc_year"
+        ]
+        if not max_non_zero_inc_year.empty:
+            max_non_zero_inc_year = max_non_zero_inc_year.iloc[0]
+        else:
+            max_non_zero_inc_year = settings["analysis_year"]
 
         best_iter_raw = rmse.select_best_iteration(
             converged_iterations=converged_ldf_arrays,
@@ -489,6 +507,7 @@ def run_profile(profile_id, all_profiles_data, vena_data, settings):
             sml_flag=state["sml_flag"],
             max_non_zero_inc_year=max_non_zero_inc_year,
             config=settings,
+            r_squared=state["curves"]["r_squared"],
         )
 
         # Build the two output DataFrames that R writes to SQL:
@@ -517,6 +536,9 @@ def run_profile(profile_id, all_profiles_data, vena_data, settings):
             "ldfs_df": ldfs_df,
             "ldfs": best_ldfs,
         }
+
+        # R line 1189: all_origin_df = best_iter_result_list[[1]]$rmse_check
+        state["triangle"]["all_origin"] = best_result.get("rmse_check", pd.DataFrame())
 
         # The selected LDFs from the best iteration
         state["selected_ldfs"] = state["best_iteration"]["ldfs"]
@@ -550,10 +572,38 @@ def run_profile(profile_id, all_profiles_data, vena_data, settings):
         # Extrapolates loss development beyond the observed triangle.
 
         state["tail_factor"] = factors.compute_tail_factor_experience(
-            initial_selected_incr_ldfs=state["selected_ldfs"],
+            initial_selected_incr_ldfs=state["initial_ldfs"],
             factor_1_index=state["factor_one_idx"]["end_index"],
-            outlier_detection_last_dev_period_index=last_dev_period_index,
+            outlier_detection_last_dev_period_index=outlier_last_dev_period_index,
+            include_less_than_one_factors=include_lt1,
         )
+
+        # R line 1245: tail_factor_df — 1-row DataFrame for export
+        state["tail_factor_df"] = pd.DataFrame([{
+            "res_year": settings["analysis_year"],
+            "res_qtr": settings["analysis_qtr"],
+            "val_flag": settings["analysis_val_flag"],
+            "profile_id": profile_id,
+            "tail_factor": state["tail_factor"],
+        }])
+
+        # R lines 1256-1258: Apply tail factor to best_iteration_factors_df.
+        # Replace Incr_Factor at the tail dev_len, then recompute CDF chain.
+        ldfs_df = state["best_iteration"]["ldfs_df"]
+        if not ldfs_df.empty:
+            index_cons_1 = state["factor_one_idx"]["end_index"]
+            dev_lens_sorted = sorted(
+                state["triangle"]["actuals_cum_profile"]["dev_len"].unique()
+            )
+            if index_cons_1 <= len(dev_lens_sorted):
+                factor_1_dev_month = dev_lens_sorted[index_cons_1 - 1]
+                ldfs_df = ldfs_df.copy()
+                ldfs_df.loc[
+                    ldfs_df["dev_len"] == factor_1_dev_month, "Incr_Factors"
+                ] = state["tail_factor"]
+                ldfs_df["Cum_Factors"] = ldfs_df["Incr_Factors"].cumprod()
+                ldfs_df["Cum_Percentages"] = 1.0 / ldfs_df["Cum_Factors"]
+                state["best_iteration"]["ldfs_df"] = ldfs_df
 
         # Recompute CDFs and percent-developed incorporating the tail
         state["selected_cdfs"] = weighted_average.compute_cdf_chain(
@@ -570,8 +620,15 @@ def run_profile(profile_id, all_profiles_data, vena_data, settings):
         # R equivalent: calc_BF_Inc_Loss(), calc_cc_IELR(), calc_LR_Ultimate()
         # Computes ultimate loss estimates using all 4 methods (DFM, BF, CC, LR).
 
+        overrides = state.get("overrides") or {}
+        methods_config = {**settings, "sml_flag": state["sml_flag"]}
         state["ultimates"] = actuarial_methods.compute_all_ultimates(
-            state, settings
+            ldfs_df=state["best_iteration"]["ldfs_df"],
+            exp_year_dev_len=state["triangle"]["exp_year_dev_len"],
+            inc_by_ay=state["triangle"]["inc_by_ay"],
+            vena_vectors=overrides.get("vectors"),
+            vena_methods=overrides.get("methods"),
+            config=methods_config,
         )
 
 
@@ -686,12 +743,13 @@ def combine_profile_results(successful_results):
         ("exp_year_selected_ultimate_working_df",   "method_selection",  "working"),
         ("summary_CoU_modified_df",                 "method_selection",  "summary_cou"),
         ("mbr_indexes_df",                          "factor_one_idx",    None),
-        ("tail_factors_df",                         "tail_factor",       None),
+        ("tail_factors_df",                         "tail_factor_df",    None),
         ("best_iter_final",                         "selected_ldfs",     None),
         ("weighted_avg_ldf_df",                     "ldf_df",            None),
         ("weighted_avg_ldf_wo_outliers_df",         "ldf_df_wo_outliers", None),
         ("iterations_summary_table_df",             "iterations_summary_table_df", None),
         ("iterations_df_row_count",                 "iterations_df_row_count",     None),
+        ("outlier_last_dev_period_index_df",        "outlier_last_dev_period_index_df", None),
     ]
 
     for result_key, state_key, sub_key in keys_to_stack:
