@@ -43,6 +43,7 @@ import method_selection
 import factors
 import ceded
 import interpolation
+import cot
 import helpers
 
 
@@ -637,12 +638,34 @@ def run_profile(profile_id, all_profiles_data, vena_data, settings):
         # Picks the best method per exposure year using rules + RMSE simulation.
         # Vena overrides take final precedence.
 
-        state["method_selection"] = method_selection.select_method_by_exposure_year(
-            state["ultimates"],
-            state["cum_percentages"],
-            state["triangle"],
+        # R line 1308-1309: Check which methods have valid Vena assumptions.
+        # state["overrides"] is R's inputs_vena — the Vena assumption table.
+        # state["overrides"]["vectors"] is the per-exposure-year assumptions
+        # (Premium, BF_IELR, CC_Exp_weight, etc.). We pass it to get_valid_methods()
+        # to check: does BF have a non-zero loss ratio? does CC have non-zero weights?
+        # If overrides is None (no Vena data), fall back to an empty DataFrame.
+        overrides_for_valid = (state.get("overrides") or {}).get("vectors", pd.DataFrame())
+
+        # Start with all 4 methods enabled (1=on), then disable any that
+        # lack valid inputs. Result example: {"DFM":1, "BF":1, "CC":0, "LR":1}
+        ultimate_methods_to_use = method_selection.get_valid_methods(
+            {"DFM": 1, "BF": 1, "CC": 1, "LR": 1},
+            overrides_for_valid,
             settings,
-            vena_overrides=state.get("overrides")
+        )
+
+        # R line 1322: Select the best method per exposure year
+        state["method_selection"] = method_selection.select_method_by_exposure_year(
+            ultimates_df=state["ultimates"],
+            best_iter_result=state["ultimates"],
+            ultimate_methods_to_use=ultimate_methods_to_use,
+            actuals_cum=state["triangle"]["actuals_cum_profile"],
+            config={
+                **settings,
+                "exp_year_dev_len": state["triangle"]["exp_year_dev_len"],
+                "profile_id": profile_id,
+                "actuals_cl_all": all_profiles_data["actuals_cl"],
+            },
         )
 
         print(f"  [{profile_id}] Methods selected for "
@@ -669,16 +692,46 @@ def run_profile(profile_id, all_profiles_data, vena_data, settings):
         # Only applies to Long-tailed profiles (SML = "L").
 
         if state["sml_flag"] == "L":
-            state["quarterly"] = interpolation.annual_to_quarterly(
+            state["quarterly"] = interpolation.interpolate_profile(
                 state["cum_percentages"],
-                state["triangle"].get("dev_periods_annual"),
+                profile_id,
                 settings
-            )
-            state["quarterly"] = interpolation.clamp_after_first_one(
-                state["quarterly"]
             )
             print(f"  [{profile_id}] Interpolated to quarterly: "
                   f"{len(state['quarterly'])} periods")
+
+
+        # ── Step 13b: Completion of Triangle (CoT) ─────────────────────────
+        # R equivalent: Lines 1761-1813 of SLU_main_code.R
+        # Calculates how IBNR spreads across future development periods.
+        # Uses the original (non-interpolated) factors from best iteration.
+
+        state["cot_combined"] = cot.compute_cot(state, settings)
+
+        if not state["cot_combined"].empty:
+            print(f"  [{profile_id}] CoT computed: "
+                  f"{len(state['cot_combined'])} future cells")
+
+
+        # ── Step 14: Build best_iter_final for this profile ───────────────
+        # R lines 2001-2007: For S/M profiles use original Cum_Percentages,
+        # for L profiles use the interpolated quarterly Cum_Percentages.
+        ldfs_df = state["best_iteration"]["ldfs_df"]
+        if state["sml_flag"] == "L" and state.get("quarterly") is not None:
+            quarterly = state["quarterly"]
+            if isinstance(quarterly, pd.DataFrame) and not quarterly.empty:
+                bif = quarterly[["dev_len", "Cum_Percentages"]].copy()
+            else:
+                bif = ldfs_df[["dev_len", "Cum_Percentages"]].copy()
+        else:
+            bif = ldfs_df[["dev_len", "Cum_Percentages"]].copy()
+
+        bif["profile_id"] = profile_id
+        bif["res_year"] = settings["analysis_year"]
+        bif["res_qtr"] = settings["analysis_qtr"]
+        bif["val_flag"] = settings["analysis_val_flag"]
+        state["best_iter_final"] = bif[["res_year", "res_qtr", "val_flag",
+                                         "profile_id", "dev_len", "Cum_Percentages"]]
 
 
         # ── Done ─────────────────────────────────────────────────────────
@@ -744,12 +797,13 @@ def combine_profile_results(successful_results):
         ("summary_CoU_modified_df",                 "method_selection",  "summary_cou"),
         ("mbr_indexes_df",                          "factor_one_idx",    None),
         ("tail_factors_df",                         "tail_factor_df",    None),
-        ("best_iter_final",                         "selected_ldfs",     None),
+        ("best_iter_final",                         "best_iter_final",   None),
         ("weighted_avg_ldf_df",                     "ldf_df",            None),
         ("weighted_avg_ldf_wo_outliers_df",         "ldf_df_wo_outliers", None),
         ("iterations_summary_table_df",             "iterations_summary_table_df", None),
         ("iterations_df_row_count",                 "iterations_df_row_count",     None),
         ("outlier_last_dev_period_index_df",        "outlier_last_dev_period_index_df", None),
+        ("cot_combined_df",                         "cot_combined",      None),
     ]
 
     for result_key, state_key, sub_key in keys_to_stack:
