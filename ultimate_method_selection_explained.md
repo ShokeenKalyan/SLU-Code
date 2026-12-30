@@ -857,3 +857,231 @@ Build summary_CoU_df (main file)
   ▼
 END
 ```
+
+---
+
+## Method Selection — Full Flow in 10 Phases
+
+This section explains the entire method selection process as a numbered sequence of phases, with concrete examples.
+
+---
+
+### Phase 0: Check Which Methods Are Valid
+
+Before anything, check if BF and CC have valid inputs from Vena:
+
+```
+Start:  DFM=ON, BF=ON, CC=ON, LR=ON
+
+Check 1: Does the current year have a loss ratio (BF_IELR or Financial_Budget_LR)?
+  → If both are 0 → turn BF OFF
+
+Check 2: Do any years have non-zero CC_Exp_weight?
+  → If all are 0 → turn CC OFF
+
+Result example: DFM=ON, BF=ON, CC=OFF, LR=ON
+```
+
+DFM and LR are always available. BF and CC can be turned off.
+
+---
+
+### Phase 1: Filter the Data
+
+Before selecting methods, narrow down which years to consider:
+
+```
+Full table: all exposure years (e.g., 2001-2026)
+                    ↓
+Filter 1: Keep only recent 12 years (business mix changes over time)
+                    ↓
+Filter 2: Keep only years with Cum_Percentages >= 50% (too immature = unreliable)
+                    ↓
+Filtered table: e.g., 2014-2025 (used for RMSE simulation)
+```
+
+The **full table** is saved separately — needed later to look up the final ultimate values.
+
+---
+
+### Phase 2: Flag Outlier Years for RMSE
+
+Some years have abnormal loss ratios that would distort the RMSE comparison:
+
+```
+Step 1: Compute DFM_ULR per year = DFM_Ultimate / Premium
+Step 2: Compute avg_dfm_ulr = sum(DFM_Ultimate) / sum(Premium)  across all filtered years
+Step 3: Flag each year:
+        If DFM_ULR is between 0.5× and 1.5× of avg_dfm_ulr → "Y" (include)
+        Otherwise → "N" (outlier, exclude from RMSE)
+```
+
+If a year is flagged "N", it won't be used as test data in the RMSE simulation.
+
+---
+
+### Phase 3: Rule-Based Selections (Pass 1)
+
+Apply 4 simple rules in order. Each rule only fills years that are still unassigned (NA):
+
+```
+Year 2014: Cum_Pct = 0.99  → Rule 1: >= 85%     → DFM ✓
+Year 2015: Cum_Pct = 0.97  → Rule 1: >= 85%     → DFM ✓
+Year 2016: Cum_Pct = 0.95  → Rule 1: >= 85%     → DFM ✓
+...
+Year 2023: Cum_Pct = 0.90  → Rule 1: >= 85%     → DFM ✓
+Year 2024: Cum_Pct = 0.87  → Rule 1: >= 85%     → DFM ✓
+Year 2025: Cum_Pct = 0.796 → Rule 1: < 85%      → NA (not assigned)
+                             Rule 2: old year?    → NO  → still NA
+                             Rule 3: current yr?  → NO  → still NA
+                             Rule 4: <= 40%?      → NO  → still NA
+Year 2026: Cum_Pct = 0.35  → Rule 1: < 85%      → NA
+                             Rule 3: current yr?  → YES → LR ✓
+```
+
+| Rule | Condition | Assigns | Why |
+|------|-----------|---------|-----|
+| 1 | Cum_Pct >= 85% | DFM | Almost fully developed — actual data is reliable |
+| 2 | Very old year (outside lookback) | DFM | Old years are fully developed |
+| 3 | Current analysis year | LR | Barely any data — rely on assumed loss ratio |
+| 4 | Cum_Pct <= 40% | LR | Too little data for DFM/BF/CC |
+
+**After rules:** Years still NA go to Pass 2 (simulation). In our example, only 2025 is NA.
+
+---
+
+### Phase 4: Hindsight RMSE Simulation (Pass 2)
+
+For each unassigned year, ask: "Which method would have been most accurate historically?"
+
+**Example for year 2025 (Cum_Pct = 0.796):**
+
+```
+Step 1: Get 2025's development month (e.g., dev_len = 84)
+
+Step 2: Get all OLDER years from the filtered table
+        → 2014, 2015, 2016, ..., 2024
+
+Step 3: For each older year, get what their actual incurred was at dev_len=84
+        (from actuals_cum table)
+
+        Example: Year 2020 had Actual_Incurred_at_84 = $500,000
+
+Step 4: Pretend each older year is at 2025's maturity (79.6%).
+        What would each method have estimated?
+
+        DFM prediction = Actual_at_84 / 0.796
+                       = 500,000 / 0.796 = $628,141
+
+        BF prediction  = Actual_at_84 + (1 - 0.796) × Premium × BF_IELR_MBR
+                       = 500,000 + 0.204 × 1,000,000 × 0.65 = $632,600
+
+        CC prediction  = Actual_at_84 + (1 - 0.796) × Premium × CC_Detrended_LR_MBR
+                       = 500,000 + 0.204 × 1,000,000 × 0.60 = $622,400
+
+Step 5: Compare each prediction to the ACTUAL DFM Ultimate
+        (what we now know the year truly developed to)
+
+        Year 2020 actual DFM_Ultimate = $635,000
+
+        DFM error = |635,000 - 628,141| = 6,859
+        BF error  = |635,000 - 632,600| = 2,400  ← closest
+        CC error  = |635,000 - 622,400| = 12,600
+
+Step 6: Do this for ALL older years, then compute RMSE:
+
+        RMSE = √(mean of squared errors across all older years)
+
+        DFM_RMSE = 10,972
+        BF_RMSE  = 10,470  ← lowest
+        CC_RMSE  = 10,536
+```
+
+**Important:** If any older years were flagged as outliers ("N"), they are excluded from this RMSE calculation. If Python and R exclude different years, the RMSE values will differ.
+
+---
+
+### Phase 5: Pick the Winner per Simulated Year
+
+For each simulated year, the `_pick_method` function runs:
+
+```
+If Cum_Pct >= 50%:
+    Consider ALL available methods (DFM, BF, CC)
+If Cum_Pct < 50%:
+    Exclude DFM, consider only BF and CC
+
+Then: pick the method with the LOWEST RMSE
+
+Tie-breaking: DFM wins ties (it's first in the list)
+```
+
+For 2025 (Cum_Pct = 0.796 >= 0.50):
+```
+Consider: DFM=10972, BF=10470, CC=10536
+Minimum:  BF (10470)
+Winner:   BF_RMSE
+```
+
+---
+
+### Phase 6: DFM Consistency Override
+
+After picking methods for all simulated years, enforce consistency:
+
+```
+Rule: If DFM is selected for ANY year, all OLDER simulated years must also be DFM.
+```
+
+Why? If a newer year is mature enough for DFM to work best, older years (even more mature) should also use DFM.
+
+```
+Before:  2022=BF, 2023=CC, 2024=DFM, 2025=BF
+                              ↑ first DFM
+After:   2022=DFM, 2023=DFM, 2024=DFM, 2025=BF
+         ↑ overridden  ↑ overridden
+```
+
+**Key edge case:** If 2025 is the ONLY simulated year, and `_pick_method` returns DFM for it, the override has no older years to change — but 2025 itself stays DFM. This is likely where the bug is in our AERO_Airlines case.
+
+---
+
+### Phase 7: Rename and Merge Back
+
+```
+Rename:  "DFM_RMSE" → "DFM_Ultimate"
+         "BF_RMSE"  → "BF_Ultimate"
+         "CC_RMSE"  → "CC_Ultimate"
+
+Merge simulation results back into the main selections table.
+Fill only where rules left NA.
+```
+
+---
+
+### Phase 8: Fallback
+
+Any year still without a method (e.g., simulation had no data) → DFM_Ultimate.
+
+---
+
+### Phase 9: Look Up the Ultimate Value
+
+For each year, go to the full ultimates table and get the dollar value from the selected method's column:
+
+```
+Year 2025, selectedMethod = "BF_Ultimate"
+→ Look up ultimates_all_years_df[exp_year==2025]["BF_Ultimate"] = $1,250,000
+→ SelectedUltimate = $1,250,000
+```
+
+---
+
+### Phase 10: Summary CoU Safety Check
+
+```
+If selectedMethod = "LR_Ultimate" AND SelectedUltimate = 0:
+    → Use Gross_Incurred instead (prevents reporting $0)
+```
+
+This is the last step before returning the final results.
